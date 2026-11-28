@@ -83,6 +83,10 @@ use ditto with sequestered resource attributes; extract with Finder or `ditto -x
 -k` to preserve those attributes. The candidate verifier uses native ditto and
 checks the extracted app signature as well as byte equality.
 
+Use `package.py` for local macOS test apps as well. Re-signing a bundle
+after swapping binaries can change the media tools' bytes. The packager
+records the signed tool hashes and checks them again after signing the app.
+
 Rust license collection requires an applicable crate grant in addition to
 attribution. Embedded font notices do not replace the font crate's own MIT/Apache
 grant. Crates declaring MPL 2.0 include their exact Cargo.lock-hashed registry

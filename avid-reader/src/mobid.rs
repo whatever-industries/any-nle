@@ -6,6 +6,19 @@
 use crate::io::{Error, MobId, Result, Uuid};
 use std::str::FromStr;
 
+/// Saved terminal source referenced by Avid's UME physical package tracks.
+pub const UME_TERMINAL_SOURCE: MobId = MobId {
+    label: [6, 10, 43, 52, 1, 1, 1, 1, 1, 1, 15, 0],
+    length: 0x13,
+    instance: [0; 3],
+    material: Uuid {
+        data1: 0x060e2b34,
+        data2: 0x7f7f,
+        data3: 0x2a80,
+        data4: [0; 8],
+    },
+};
+
 /// Typed equivalent of py-avb's `MobID.to_dict()` / `from_dict()` shape.
 /// The nested `material` fields are the UUID's Data1..Data4 components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -16,6 +16,7 @@ mod premiere_review;
 mod report;
 mod rewrap_size;
 mod storage;
+mod updates;
 mod wizard;
 
 fn main() -> eframe::Result {

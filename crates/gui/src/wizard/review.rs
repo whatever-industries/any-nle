@@ -422,6 +422,11 @@ pub(super) fn blocker_card(
                 ReviewAction::Choose(Pick::ProxyMedia),
             ),
         ),
+        BundledMediaTools => (
+            "Bundled media tools failed verification",
+            "Install a complete Any NLE package to restore FFmpeg and ffprobe together.",
+            ("Get Any NLE package", ReviewAction::OpenReleaseDownloads),
+        ),
         MediaTools => (
             "Check the media tools",
             "Review the FFmpeg and ffprobe paths, or reset them to the bundled tools. Then return to Review.",
@@ -472,6 +477,9 @@ pub(super) fn blocker_card(
         if recovery_button(ui, label, description) {
             action = Some(target);
         }
+        if issue.kind == BundledMediaTools && ui.button("Choose other media tools").clicked() {
+            action = Some(ReviewAction::Media(MediaJump::Tools));
+        }
         if matches!(issue.kind, RewrapMissingMedia | RewrapMissingOriginal)
             && ui.button("Switch to Separate files").clicked()
         {
@@ -489,13 +497,19 @@ pub(super) fn blocker_card(
             .show(ui, |ui| {
                 ui.label(&issue.message);
                 ui.horizontal_wrapped(|ui| {
+                    let now = ui.input(|input| input.time);
                     if ui.button("Copy details").clicked() {
                         let mut details = vec![issue.message.as_str()];
                         details.extend(issue.affected.iter().map(String::as_str));
                         ui.ctx().copy_text(details.join("\n"));
+                        browser.details_copied_until = Some(now + 2.);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
                     }
                     if ui.button("Save preflight report").clicked() {
                         action = Some(ReviewAction::Choose(Pick::SavePreflightReport));
+                    }
+                    if browser.details_copied_until.is_some_and(|until| now < until) {
+                        ui.small("Copied to clipboard");
                     }
                 });
                 blocker_details(ui, &issue.affected, &issue.timeline_groups, browser);

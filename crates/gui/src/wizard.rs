@@ -1,6 +1,6 @@
 use crate::model::{Choices, ClipMode, Page, Preset, RequiredInput, Snapshot, Wizard};
 use crate::report::ReportBrowser;
-use crate::{direction, icons::Glyph, palette, storage};
+use crate::{direction, icons::Glyph, palette, storage, updates};
 use anynle_app::diagnostics::Diagnostics;
 use anynle_app::job::{
     self, BinPath, BlockerKind, CancelToken, Completion, CompletionStatus, Inventory, JobSpec, PreparedJob,
@@ -23,17 +23,17 @@ mod automation;
 #[cfg(feature = "wizard-automation")]
 pub(super) use automation::run as run_automation;
 
-const CANVAS: Color32 = Color32::from_rgb(27, 28, 39);
-const RAIL: Color32 = Color32::from_rgb(37, 37, 52);
-const SURFACE: Color32 = Color32::from_rgb(40, 41, 56);
-const CONTROL: Color32 = Color32::from_rgb(52, 53, 71);
-const BORDER: Color32 = Color32::from_rgb(60, 61, 80);
-const INK: Color32 = Color32::from_rgb(241, 239, 251);
-const MUTED: Color32 = Color32::from_rgb(176, 175, 195);
-const ACCENT: Color32 = Color32::from_rgb(196, 186, 255);
-const SELECTED: Color32 = Color32::from_rgb(59, 54, 89);
-const PRIMARY: Color32 = Color32::from_rgb(201, 190, 255);
-const PRIMARY_INK: Color32 = Color32::from_rgb(35, 29, 69);
+const CANVAS: Color32 = Color32::from_rgb(24, 25, 32);
+const RAIL: Color32 = Color32::from_rgb(33, 33, 43);
+const SURFACE: Color32 = Color32::from_rgb(36, 37, 47);
+const CONTROL: Color32 = Color32::from_rgb(47, 48, 61);
+const BORDER: Color32 = Color32::from_rgb(56, 56, 70);
+const INK: Color32 = Color32::from_rgb(240, 238, 247);
+const MUTED: Color32 = Color32::from_rgb(174, 173, 190);
+const ACCENT: Color32 = Color32::from_rgb(191, 181, 231);
+const SELECTED: Color32 = Color32::from_rgb(52, 48, 72);
+const PRIMARY: Color32 = Color32::from_rgb(195, 183, 234);
+const PRIMARY_INK: Color32 = Color32::from_rgb(32, 27, 58);
 const GOOD: Color32 = Color32::from_rgb(133, 222, 190);
 const AMBER: Color32 = Color32::from_rgb(244, 199, 137);
 const ERROR_SURFACE: Color32 = Color32::from_rgb(61, 41, 54);
@@ -62,6 +62,7 @@ enum Pick {
     Ffprobe,
 }
 enum Event {
+    UpdateAvailable(semver::Version),
     Progress(Progress),
     Catalog(u64, Result<Vec<BinPath>, String>),
     Inventory(u64, Result<Inventory, String>),
@@ -85,6 +86,7 @@ enum ReviewAction {
     Step(Page),
     Choose(Pick),
     Media(MediaJump),
+    OpenReleaseDownloads,
     SwitchToSeparate { enable_offline_media: bool },
     Recheck,
     ClearRewrap,
@@ -192,6 +194,7 @@ fn semibold(size: f32) -> egui::FontId {
 
 pub struct App {
     wizard: Wizard,
+    available_update: Option<semver::Version>,
     remember_choices: bool,
     bin_picker: BinPicker,
     inventory: Option<Inventory>,
@@ -236,6 +239,16 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, replay: Option<PathBuf>) -> Self {
         let mut app = Self::session(&cc.egui_ctx);
+        let tx = app.tx.clone();
+        let ctx = cc.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("release-check".into())
+            .spawn(move || {
+                if let Some(version) = updates::check() {
+                    let _ = tx.send(Event::UpdateAvailable(version));
+                    ctx.request_repaint();
+                }
+            });
         app.remember_choices = true;
         match storage::load() {
             Ok(Some(c)) => app.wizard.choices = c,
@@ -260,6 +273,7 @@ impl App {
         let (tx, rx) = mpsc::sync_channel(32);
         Self {
             wizard: Wizard::default(),
+            available_update: None,
             remember_choices: false,
             bin_picker: BinPicker::default(),
             inventory: None,
@@ -321,7 +335,7 @@ impl App {
         style.visuals.panel_fill = CANVAS;
         style.visuals.window_fill = SURFACE;
         style.visuals.window_stroke = egui::Stroke::new(1., BORDER);
-        style.visuals.extreme_bg_color = Color32::from_rgb(22, 23, 33);
+        style.visuals.extreme_bg_color = Color32::from_rgb(20, 21, 29);
         style.visuals.faint_bg_color = SURFACE;
         style.visuals.selection.bg_fill = SELECTED;
         style.visuals.selection.stroke = egui::Stroke::new(1., ACCENT);
@@ -745,6 +759,7 @@ impl App {
                 break;
             };
             match event {
+                Event::UpdateAvailable(version) => self.available_update = Some(version),
                 Event::WorkerFailed(message) => {
                     self.close_when_idle = false;
                     self.busy = false;
@@ -997,7 +1012,7 @@ impl App {
         let ready = self.wizard.inputs.check_required_paths().is_ok();
         self.highlight_required_input = !ready;
         if !ready {
-            self.wizard.page = Page::Direction;
+            self.set_page(Page::Direction);
         }
         ready
     }
@@ -1139,38 +1154,37 @@ impl App {
             if inv.native_media == 0 && inv.ume_originals > 0 {
                 Self::card(ui, |ui| {
                     ui.colored_label(GOOD, "Linked-original candidates found.");
-                    ui.label("Pre-flight checks these original-file links. If all qualify, no new media folder is needed. Your native-media choice is remembered for other projects.");
+                    ui.label("Pre-flight checks these original-file links. If all qualify, no new media folder is needed.");
                 });
             }
         }
         Self::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Clip layout").font(semibold(14.)));
-                if self.wizard.choices.mode != ClipMode::Rewrap
-                    && ui.link("Use recommended mode").clicked()
-                {
-                    self.wizard.choices.mode = ClipMode::Rewrap;
+                let label = ui.label(RichText::new("Clip layout").font(semibold(14.)));
+                let mode = &mut self.wizard.choices.mode;
+                let recommended = ClipMode::default();
+                egui::ComboBox::from_id_salt("clip-layout")
+                    .selected_text(mode.label())
+                    .width(195.)
+                    .show_ui(ui, |ui| {
+                        for choice in ClipMode::ALL {
+                            let label = if choice == recommended {
+                                format!("{} (recommended)", choice.label())
+                            } else {
+                                choice.label().into()
+                            };
+                            let (summary, limitation) = choice.explanation();
+                            ui.selectable_value(mode, choice, label)
+                                .on_hover_text(format!("{summary} {limitation}"));
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+                if *mode == recommended {
+                    ui.label(RichText::new("Recommended").small().color(ACCENT));
                 }
                 self.why_button(ui, "How clips are built");
             });
-            for mode in ClipMode::ALL {
-                let selected = self.wizard.choices.mode == mode;
-                egui::Frame::new()
-                    .fill(if selected { SELECTED } else { SURFACE })
-                    .corner_radius(7)
-                    .inner_margin(egui::Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            let choice = ui.radio_value(&mut self.wizard.choices.mode, mode, mode.label());
-                            let (summary, limitation) = mode.explanation();
-                            choice.on_hover_text(format!("{summary} {limitation}"));
-                            if mode == ClipMode::Rewrap {
-                                ui.label(RichText::new("Recommended").small().color(ACCENT));
-                            }
-                        });
-                    });
-            }
             let mode = self.wizard.choices.mode;
             let (summary, limitation) = mode.explanation();
             ui.label(RichText::new(summary).small());
@@ -1410,7 +1424,7 @@ impl App {
     }
     fn take_review_action(&mut self, action: ReviewAction, ctx: &egui::Context) {
         match action {
-            ReviewAction::Step(page) => self.wizard.page = page,
+            ReviewAction::Step(page) => self.set_page(page),
             ReviewAction::Choose(pick) => self.pick(pick, ctx),
             ReviewAction::SwitchToSeparate { enable_offline_media } => {
                 self.wizard.choices.mode = ClipMode::Separate;
@@ -1418,11 +1432,14 @@ impl App {
                     self.wizard.choices.allow_offline_media = true;
                 }
                 self.invalidate();
-                self.wizard.page = Page::Clips;
+                self.set_page(Page::Clips);
             }
             ReviewAction::Media(jump) => {
                 self.media_jump = Some(jump);
-                self.wizard.page = Page::Clips;
+                self.set_page(Page::Clips);
+            }
+            ReviewAction::OpenReleaseDownloads => {
+                ctx.open_url(egui::OpenUrl::new_tab(updates::RELEASES_PAGE));
             }
             ReviewAction::Recheck => self.prepare(ctx),
             ReviewAction::ClearRewrap => {
@@ -1619,7 +1636,7 @@ impl App {
             &mut self.report, &mut self.why));
         if ui.button("Convert another project").clicked() {
             self.invalidate();
-            self.wizard.page = Page::Direction;
+            self.set_page(Page::Direction);
             self.wizard.invalidate();
         }
     }
@@ -1737,13 +1754,21 @@ impl App {
             }
         }
         if !self.busy && page != Page::Direction && ui.button("Back").clicked() {
-            self.wizard.page = if page == Page::Clips { Page::Direction } else { Page::Clips };
+            self.set_page(if page == Page::Clips { Page::Direction } else { Page::Clips });
+            ui.ctx().request_repaint();
         }
+    }
+
+    fn set_page(&mut self, page: Page) {
+        if self.wizard.page == Page::Review && page != Page::Review {
+            self.notice = None;
+        }
+        self.wizard.page = page;
     }
 
     fn open_step(&mut self, page: Page, ctx: &egui::Context) {
         if page == Page::Direction || self.require_project_paths() {
-            self.wizard.page = page;
+            self.set_page(page);
             if page == Page::Review && self.prepared.is_none() && self.review_blocker.is_none() {
                 self.prepare(ctx);
             }
@@ -1896,7 +1921,20 @@ impl eframe::App for App {
                 egui::Panel::bottom("activity-footer")
                     .show_separator_line(false)
                     .frame(egui::Frame::new().fill(RAIL))
-                    .show(ui, |ui| self.activity.button(ui));
+                    .show(ui, |ui| {
+                        if let Some(version) = &self.available_update
+                            && ui
+                                .add(
+                                    egui::Button::new(RichText::new("Update available").color(ACCENT))
+                                        .fill(SELECTED),
+                                )
+                                .on_hover_text(format!("Download Any NLE {version} from GitHub"))
+                                .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(updates::release_url(version)));
+                        }
+                        self.activity.button(ui);
+                    });
                 egui::ScrollArea::vertical()
                     .id_salt("step-scroll")
                     .show(ui, |ui| self.steps(ui));
@@ -2160,6 +2198,75 @@ pub(crate) mod report_view_tests {
     }
 
     #[test]
+    fn update_notification_opens_the_selected_release_page() {
+        let ctx = egui::Context::default();
+        let mut app = App::session(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, mut input: egui::RawInput| {
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(760., 520.),
+            ));
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
+        };
+
+        let initial = draw(&mut app, egui::RawInput::default());
+        assert!(text_center(&initial, "Update available").is_none());
+        app.tx
+            .send(Event::UpdateAvailable(
+                semver::Version::parse("0.1.0-alpha.13").unwrap(),
+            ))
+            .unwrap();
+        let available = draw(&mut app, egui::RawInput::default());
+        let button = text_center(&available, "Update available").unwrap();
+        let clicked = draw(&mut app, click(button));
+        assert!(clicked.platform_output.commands.iter().any(|command| matches!(
+            command,
+            egui::OutputCommand::OpenUrl(url)
+                if url.url == "https://github.com/whatever-industries/any-nle/releases/tag/v0.1.0-alpha.13"
+        )));
+    }
+
+    #[test]
+    fn clip_layout_menu_updates_job_and_invalidates_review() {
+        let ctx = egui::Context::default();
+        let mut app = App::session(&ctx);
+        app.wizard.page = Page::Clips;
+        assert!(app.wizard.accept_review(app.wizard.revision()));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, mut input: egui::RawInput| {
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(760., 520.),
+            ));
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
+        };
+        let initial = draw(&mut app, egui::RawInput::default());
+        assert!(text_center(&initial, "Allow offline media").is_none());
+        assert!(text_center(&initial, "Separate files").is_none());
+        let rewrap = text_center(&initial, "Rewrap to native clips").unwrap();
+
+        draw(&mut app, click(rewrap));
+        let open = draw(&mut app, egui::RawInput::default());
+        for label in ["Rewrap to native clips (recommended)", "Grouped", "Merged"] {
+            assert!(text_center(&open, label).is_some(), "{label}");
+        }
+        let separate = text_center(&open, "Separate files").unwrap();
+        draw(&mut app, click(separate));
+        assert_eq!(app.spec().mode, job::ClipMode::Separate);
+        assert!(!app.wizard.can_convert());
+
+        let selected = draw(&mut app, egui::RawInput::default());
+        assert!(text_center(&selected, "Allow offline media").is_some());
+        assert!(text_center(&selected, "Primary media").is_some());
+        assert!(text_center(&selected, "Choose media parent…").is_none());
+    }
+
+    #[test]
     fn missing_project_paths_highlight_only_the_blocking_section() {
         let ctx = egui::Context::default();
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
@@ -2217,6 +2324,35 @@ pub(crate) mod report_view_tests {
         let back = text_center(&media, "Back").unwrap();
         let review = text_center(&media, "Run review").unwrap();
         assert!(title.x < back.x && back.x < review.x && (title.y - review.y).abs() < 6.);
+    }
+
+    #[test]
+    fn bundled_media_tools_recovery_opens_package_downloads() {
+        let ctx = egui::Context::default();
+        let mut app = App::session(&ctx);
+        let issue = ReviewBlocker::new(
+            BlockerKind::BundledMediaTools,
+            "bundled ffmpeg checksum mismatch",
+        );
+        let mut browser = ReportBrowser::default();
+        let mut initial = ctx.run_ui(egui::RawInput::default(), |ui| {
+            review::blocker_card(ui, &issue, &mut browser);
+        });
+        initial.textures_delta.clear();
+        let button = text_center(&initial, "Get Any NLE package").unwrap();
+        assert!(text_center(&initial, "Choose other media tools").is_some());
+        let mut output = ctx.run_ui(click(button), |ui| {
+            if let Some(action) = review::blocker_card(ui, &issue, &mut browser) {
+                app.take_review_action(action, ui.ctx());
+            }
+        });
+        output.textures_delta.clear();
+        assert!(
+            output.platform_output.commands.iter().any(|command| matches!(
+                command,
+                egui::OutputCommand::OpenUrl(url) if url.url == updates::RELEASES_PAGE
+            ))
+        );
     }
 
     #[test]
@@ -2295,6 +2431,54 @@ pub(crate) mod report_view_tests {
         assert!(app.review_blocker.is_none());
         assert!(!app.wizard.can_convert());
         assert_eq!(app.notice.as_deref(), Some("Cancelled; no project was published."));
+    }
+
+    #[test]
+    fn leaving_review_clears_the_diagnostics_save_notice() {
+        for (button, destination) in [("Back", Page::Clips), ("Project", Page::Direction)] {
+            let ctx = egui::Context::default();
+            let mut app = App::session(&ctx);
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("review.json");
+            app.wizard.page = Page::Review;
+            app.wizard.inputs.bins.push("Source.avb".into());
+            app.wizard.inputs.output = directory.path().join("Converted.prproj");
+            app.review_blocker = Some(ReviewBlocker::new(
+                BlockerKind::RewrapMissingMedia,
+                "The source file is missing.",
+            ));
+            app.diagnostic_preview = Some((
+                DiagnosticSource::Review,
+                app.review_diagnostics().unwrap(),
+            ));
+            app.receive_events(
+                &ctx,
+                Some(Event::Picked(Pick::SaveDiagnostics, Some(vec![path.clone()]))),
+            );
+            assert!(path.is_file());
+            let notice = format!("Diagnostics saved to {}", path.display());
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut draw = |app: &mut App, mut input: egui::RawInput| {
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO, egui::vec2(1000., 620.),
+                ));
+                let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+                output.textures_delta.clear();
+                output
+            };
+
+            let review = draw(&mut app, egui::RawInput::default());
+            assert!(text_center(&review, &notice).is_some());
+            draw(&mut app, click(text_center(&review, button).unwrap()));
+            assert_eq!(app.wizard.page, destination);
+            let previous_step = draw(&mut app, egui::RawInput::default());
+            assert!(text_center(&previous_step, &notice).is_none());
+            draw(&mut app, click(text_center(&previous_step, "Review").unwrap()));
+            let returned = draw(&mut app, egui::RawInput::default());
+            assert_eq!(app.wizard.page, Page::Review);
+            assert!(app.review_blocker.is_some());
+            assert!(text_center(&returned, &notice).is_none());
+        }
     }
 
     #[test]
@@ -2398,7 +2582,7 @@ pub(crate) mod report_view_tests {
         let next = text_center(&output, "Continue").unwrap();
         assert!(next.x > heading.x && (next.y - heading.y).abs() < 6.);
         assert!(destination.y > next.y + 22. && destination.y < 500.);
-        assert!(text_center(&output, "Use recommended mode").is_none());
+        assert!(text_center(&output, "Clip layout").is_none());
     }
 
     #[test]
@@ -2471,6 +2655,7 @@ pub(crate) mod report_view_tests {
         assert!(text_center(&filtered, "Missing file 1").is_none());
         let copied = frame(click(text_center(&filtered, "Copy details").unwrap()));
         let full = format!("{}\n{}", issue.message, issue.affected.join("\n"));
+        assert!(text_center(&copied, "Copied to clipboard").is_some());
         assert!(
             copied.platform_output.commands.iter().any(|command| {
                 matches!(command, egui::OutputCommand::CopyText(text) if text == &full)

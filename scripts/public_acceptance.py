@@ -42,6 +42,8 @@ def run(output):
         ('gui_report', ['-p', 'anynle-gui', '--bin', 'any-nle-gui', 'report'], 3, workspace),
         ('gui_svg_arrow', ['-p', 'anynle-gui', '--bin', 'any-nle-gui', 'icons::tests'], 1, workspace),
         ('gui_diagnostics', ['-p', 'anynle-gui', '--bin', 'any-nle-gui', 'diagnostics_review_and_activity'], 1, workspace),
+        ('gui_updates', ['-p', 'anynle-gui', '--bin', 'any-nle-gui', 'updates::tests'], 3, workspace),
+        ('gui_update_notification', ['-p', 'anynle-gui', '--bin', 'any-nle-gui', 'update_notification'], 1, workspace),
         ('diagnostics', ['-p', 'anynle-app', '--lib', 'diagnostics::tests'], 1, workspace),
         ('support_mcp', ['-p', 'anynle-app', '--test', 'support_mcp'], 2, workspace),
         ('media_verification', ['-p', 'anynle-media-verification', '--lib'], 4, workspace),

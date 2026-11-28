@@ -5,6 +5,16 @@ eframe/egui 0.37 with the Glow renderer, AccessKit, bundled fonts, X11 and Wayla
 It calls `anynle_app::job` in process. The CLI and GUI share the same job preparation and
 publication engine; the GUI does not run the CLI as a subprocess.
 
+Any NLE checks GitHub's public release list once per launch in the background.
+**Update available** in the sidebar opens the newer version's download page.
+Alpha and beta installs can see newer prereleases and stable releases.
+Stable installs receive stable release notices.
+
+Each package includes a verified FFmpeg and ffprobe pair. If the bundled pair
+fails verification, **Get Any NLE package** in Review opens the release downloads
+so you can reinstall the full package, even if you already have the latest version.
+**Choose other media tools** opens the explicit backend paths for a local override.
+
 The guided steps are **Project**, **Media**, and **Review**. **Advanced settings**
 in the sidebar opens **Markers & colors** and **Effects**.
 Avid Media Composer → Premiere is the default. Avid Media Composer → Resolve
@@ -14,9 +24,10 @@ tree lists paths and folders before the app opens any bin. Search reveals matchi
 branches in large projects. Each checkbox selects the whole bin. **Source options**
 contains the Trash/Attic opt-in and sequence-source dependency settings.
 Media locations accept Avid roots, original-media roots and explicit
-saved-prefix mappings. The clips step keeps
-the chosen construction even when a qualified UME-only job bypasses native rewrapping.
-New media uses a new folder; the visible notice is **Creates new media.**
+saved-prefix mappings. On the Media step, the **Clip layout** menu starts
+with **Rewrap to native clips**, the recommended layout for Avid → Premiere.
+The chosen layout still applies when a qualified UME-only job bypasses native
+rewrapping. New media uses a new folder and shows **Creates new media.**
 
 Marker conflict rules, the 16 named Avid marker colors, all 32 clip palette swatches and
 custom RGB mappings use the existing policy. Current effect handling is shown by type;
@@ -36,8 +47,10 @@ To locate moved originals, enter a saved folder prefix and choose its current fo
 camera original. **Rewrap proxy for compatibility** uses an existing output
 folder for a verified stereo proxy and displays **Creates new media.**
 Review lists the matched camera file, channels used from that file, and the
-proxy path. **Rewrap to native clips** uses its own media folder and requires
-the source media online.
+proxy path. **Rewrap to native clips** uses its own media folder for managed
+OP-Atom files and requires those files online. Qualified linked originals
+stay in place. Review lists linked originals left as marked gaps when their
+media cannot be verified and the saved edit bounds are clear.
 [Verification and relink scope](VERIFIED-RELINK.md)
 
 **Run review** checks the job without creating outputs. The summary
@@ -151,7 +164,8 @@ includes the checks that run after reading, such as cross-bin references and med
 
 Open **Saved settings** in the sidebar to load or save a preset or job file. Presets
 store translation choices and color mappings, without project/media/output paths.
-Last choices are remembered locally. The shared job file stores exact paths for replay;
+Other choices are remembered locally. Loading a preset or job restores its
+saved clip layout. The shared job file stores exact paths for replay.
 `any-nle-gui --job SETTINGS.json` loads it for a fresh check, and Review provides a CLI
 equivalent. Settings schemas and bounds are validated. A preset save refuses an existing
 file. No telemetry, updater or default AVB association is installed.

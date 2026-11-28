@@ -295,6 +295,7 @@ fn legacy_mxf_fixture() -> av::SourceProject {
             channels: (!picture).then_some(1), sample_rate: (!picture).then_some(48_000.0),
             stored_quantization_bits: (!picture).then_some(24),
             display_raster: picture.then_some((1920, 1080)), file_track: Some(track.index),
+            rec709_video_levels: false,
             motion_audio_track_start: None,
         })
     }).collect();
@@ -2022,6 +2023,73 @@ fn named_aac_and_smpte_ds_source_groups_preserve_declared_order() {
 }
 
 #[test]
+fn managed_rewrap_links_verified_prores_and_marks_unqualified_originals() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("Original.mov");
+    std::fs::write(&path, b"synthetic original").unwrap();
+    let (mut facts, index) = fixture(1);
+    let source = &mut facts.masters[0];
+    source.id = "revision/bin/0/item/0".into();
+    source.rate = av::Rate::new(24_000, 1001);
+    source.master.edit_rate = 23.976;
+    source.master.start = Some(extract::Timecode { frames: 109_440, fps: 24, drop: false });
+    let track = &mut source.master.tracks[0];
+    track.kind = KIND_PICTURE;
+    track.edit_rate = 23.976;
+    track.length = 48;
+    track.essence = Some(Essence::Picture {
+        compression: "apch".into(), resolution_id: 0, width: 1920, height: 1080,
+        display_aspect: Some((16, 9)),
+    });
+    source.originals = vec![Some(av::OriginalTrack {
+        locators: vec![path.to_str().unwrap().into()],
+        descriptor_class: "CDCI".into(), descriptor_rate: 23.976, descriptor_length: 48,
+        channels: None, sample_rate: None, stored_quantization_bits: None,
+        display_raster: Some((1920, 1080)), file_track: Some(1),
+        rec709_video_levels: false, motion_audio_track_start: None,
+    })];
+    let probe = r#"{
+        "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"qt  "}},
+        "streams":[
+            {"index":0,"codec_type":"video","codec_name":"prores","codec_tag_string":"apch",
+             "profile":"HQ","pix_fmt":"yuv422p10le","width":1920,"height":1080,
+             "avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001","field_order":"progressive",
+             "sample_aspect_ratio":"1:1","nb_frames":"48","start_pts":0,"duration_ts":48048,
+             "time_base":"1/24000","tags":{"timecode":"01:16:00:00"}},
+            {"index":1,"codec_type":"data","codec_tag_string":"tmcd","nb_frames":"1",
+             "avg_frame_rate":"24000/1001","start_pts":0,"duration_ts":48048,
+             "time_base":"1/24000","tags":{"timecode":"01:16:00:00"}}
+        ]
+    }"#;
+    let mut edited = event("picture-edit", 1, 1, 12, 24, None);
+    edited.event.kind = KIND_PICTURE;
+    let mut timeline = sequence(vec![edited]);
+    timeline.rate = av::Rate::new(24_000, 1001);
+    let range = timeline.events[0].range.as_mut().unwrap();
+    range.record_rate = timeline.rate.unwrap();
+    range.source_rate = timeline.rate.unwrap();
+    facts.sequences = vec![timeline];
+
+    let rewrap = original::OriginalOptions { allow_linked_original_gaps: true, ..Default::default() };
+    let verified = original::OriginalIndex::scan_with(&facts, &rewrap, |_| Ok(graph::json::parse(probe).unwrap())).unwrap();
+    let selected = &verified.tracks[&(facts.masters[0].id.clone(), 0)];
+    assert_eq!(selected.rate, Rational::new(24_000, 1001));
+    assert_eq!(selected.embedded_mov_timecode, Some(Observed::Known(109_440)));
+
+    let invalid = probe.replace("01:16:00:00", "01:17:00:00");
+    let inspect = |_: &Path| Ok(graph::json::parse(&invalid).unwrap());
+    assert!(original::OriginalIndex::scan_with(&facts, &Default::default(), inspect).is_err());
+    let omitted = original::OriginalIndex::scan_with(&facts, &rewrap, inspect).unwrap();
+    assert!(omitted.tracks.is_empty());
+    let result = build_selected(&facts, &index, "test", &["bin".into()], &omitted, &MotionMxf::default()).unwrap();
+    let sequence = &result.graph.sequences[0];
+    assert!(sequence.placements.is_empty());
+    assert_eq!(sequence.markers[0].owner_occurrence, "picture-edit");
+    assert_eq!(sequence.markers[0].start, Rational::new(1001, 2000));
+    assert_eq!(sequence.markers[0].duration, Rational::new(1001, 1000).unwrap());
+}
+
+#[test]
 fn original_probe_review_groups_only_edits_for_the_failed_file() {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("Original.wav");
@@ -2039,6 +2107,7 @@ fn original_probe_review_groups_only_edits_for_the_failed_file() {
         stored_quantization_bits: Some(24),
         display_raster: None,
         file_track: Some(if channel == 3 { 1 } else { channel }),
+        rec709_video_levels: false,
         motion_audio_track_start: None,
     })).collect();
     let selected = sequence(vec![
@@ -2097,6 +2166,7 @@ fn original_aac_review_names_the_profile_and_groups_all_edits_of_the_failed_file
         stored_quantization_bits: None,
         display_raster: (track == 0).then_some((1920, 1080)),
         file_track: Some(if track == 0 { 1 } else { track }),
+        rec709_video_levels: false,
         motion_audio_track_start: (track != 0).then_some(1),
     })).collect();
     let mut unrelated = fixture(1).0.masters.remove(0);
@@ -2137,6 +2207,48 @@ fn original_aac_review_names_the_profile_and_groups_all_edits_of_the_failed_file
 }
 
 #[test]
+fn timecoded_hd_aac_requires_both_saved_origins_to_agree() {
+    let rate = Rate::new(24_000, 1001).unwrap();
+    let (mut facts, _) = fixture(3);
+    let master = &mut facts.masters[0];
+    master.rate = Some(rate);
+    master.master.stereo_pairs.clear();
+    master.master.tracks[0].kind = KIND_PICTURE;
+    let samples = 48 * 2002;
+    for (ordinal, track) in master.master.tracks.iter_mut().enumerate() {
+        let picture = ordinal == 0;
+        track.index = if picture { 1 } else { ordinal as i64 };
+        track.edit_rate = if picture { 23.976 } else { 46.875 };
+        track.length = if picture { 48 } else { samples + 1024 };
+        master.originals.push(Some(av::OriginalTrack {
+            locators: vec!["/Synthetic/Clip.mp4".into()],
+            descriptor_class: if picture { "CDCI" } else { "MPGA" }.into(),
+            descriptor_rate: track.edit_rate,
+            descriptor_length: track.length,
+            channels: (!picture).then_some(2),
+            sample_rate: (!picture).then_some(48_000.),
+            stored_quantization_bits: None,
+            display_raster: picture.then_some((1920, 1080)),
+            rec709_video_levels: false,
+            file_track: Some(track.index),
+            motion_audio_track_start: (!picture).then_some(0),
+        }));
+    }
+    let picture = graph::json::parse(r#"{"nb_frames":48,"avg_frame_rate":"24000/1001","width":1920,"height":1080}"#).unwrap();
+    let origin = |master: &av::SourceMaster, timecoded| {
+        original::same_rate_aac_origin(master, samples, &picture, rate, timecoded)
+    };
+    assert_eq!(origin(master, true), Some(0));
+    assert_eq!(origin(master, false), None);
+    master.originals[2].as_mut().unwrap().motion_audio_track_start = None;
+    assert_eq!(origin(master, true), None);
+    master.originals[2].as_mut().unwrap().motion_audio_track_start = Some(1);
+    assert_eq!(origin(master, true), None);
+    master.originals[1].as_mut().unwrap().motion_audio_track_start = Some(1);
+    assert_eq!(origin(master, true), Some(1));
+}
+
+#[test]
 fn blocked_original_review_checks_remaining_paths_without_probing_media() {
     let scratch = tempfile::tempdir().unwrap();
     let saved = scratch.path().join("saved");
@@ -2159,6 +2271,7 @@ fn blocked_original_review_checks_remaining_paths_without_probing_media() {
             stored_quantization_bits: Some(24),
             display_raster: None,
             file_track: Some(1),
+            rec709_video_levels: false,
             motion_audio_track_start: None,
         })).collect();
         master
@@ -2270,6 +2383,7 @@ fn explicit_root_mappings_keep_same_named_originals_distinct() {
             stored_quantization_bits: Some(24),
             display_raster: None,
             file_track: Some(1),
+            rec709_video_levels: false,
             motion_audio_track_start: None,
         })];
     }
@@ -2354,7 +2468,7 @@ fn controlled_original_pcm_and_compressed_clocks_use_physical_streams_without_mx
     for (codec,bits,representation) in [("pcm_s16le",16,"pcm16"),("pcm_s24le",24,"pcm24"),("aac",16,"aac")] {
         let compressed=codec=="aac";let path=dir.join(if compressed{"source.mp4"}else{"source.wav"});std::fs::write(&path,b"synthetic probe witness").unwrap();
         let (mut facts,_)=fixture(2);let m=&mut facts.masters[0];
-        m.originals=(1..=2).map(|channel|Some(av::OriginalTrack{locators:vec![path.to_str().unwrap().into()],descriptor_class:if compressed{"MPGA"}else{"PCMA"}.into(),descriptor_rate:if compressed{46.875}else{48000.0},descriptor_length:96000,channels:Some(2),sample_rate:Some(48000.0),stored_quantization_bits:Some(bits),display_raster:None,file_track:Some(channel),motion_audio_track_start:None})).collect();
+        m.originals=(1..=2).map(|channel|Some(av::OriginalTrack{locators:vec![path.to_str().unwrap().into()],descriptor_class:if compressed{"MPGA"}else{"PCMA"}.into(),descriptor_rate:if compressed{46.875}else{48000.0},descriptor_length:96000,channels:Some(2),sample_rate:Some(48000.0),stored_quantization_bits:Some(bits),display_raster:None,file_track:Some(channel),rec709_video_levels:false,motion_audio_track_start:None})).collect();
         for t in &mut m.master.tracks {t.edit_rate=if compressed{46.875}else{48000.0};t.essence=if compressed{Some(Essence::Other("MPGA".into()))}else{Some(Essence::Sound{sample_rate:48000.,bits,channels:2})};}
         let mut streams=vec![];
         if compressed{streams.push(graph::json::parse(r#"{"index":0,"codec_type":"video","codec_name":"h264","codec_tag_string":"avc1","profile":"High","level":40,"pix_fmt":"yuv420p","width":1920,"height":1080,"avg_frame_rate":"24/1","r_frame_rate":"24/1","field_order":"progressive","sample_aspect_ratio":"1:1"}"#).unwrap());}

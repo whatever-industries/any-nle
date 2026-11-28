@@ -1,5 +1,5 @@
 //! Local choices only. Presets never include source names, media paths, or output destinations.
-use crate::model::{Choices, Preset};
+use crate::model::{Choices, ClipMode, Preset};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,15 @@ pub fn load() -> Result<Option<Choices>, String> {
     let Some(path) = settings_path() else {
         return Ok(None);
     };
-    match read_settings(&path) {
-        Ok(text) => Preset::from_json(&text).map(|p| Some(p.choices)),
+    load_remembered(&path)
+}
+fn load_remembered(path: &Path) -> Result<Option<Choices>, String> {
+    match read_settings(path) {
+        Ok(text) => {
+            let mut choices = Preset::from_json(&text)?.choices;
+            choices.mode = ClipMode::default();
+            Ok(Some(choices))
+        }
         Err(_) if !path.exists() => Ok(None),
         Err(e) => Err(format!("Couldn't read remembered settings: {e}")),
     }
@@ -50,4 +57,28 @@ pub fn read_settings(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut text=String::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take(1_048_577).read_to_string(&mut text).map_err(|e|e.to_string())?;
     if text.len()>1_048_576{return Err("Settings grew beyond 1 MiB while reading".into())}Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_wizard_uses_rewrap_even_with_a_remembered_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wizard-settings.json");
+        let choices = Choices {
+            mode: ClipMode::Separate,
+            include_trash_attic: true,
+            allow_offline_media: true,
+            ..Choices::default()
+        };
+        let preset = Preset::new("Last used".into(), choices.clone());
+        let json = preset.to_json().unwrap();
+        write_new(&path, &json).unwrap();
+
+        let expected = Choices { mode: ClipMode::Rewrap, ..choices };
+        assert_eq!(load_remembered(&path).unwrap(), Some(expected));
+        assert_eq!(Preset::from_json(&read_settings(&path).unwrap()).unwrap(), preset);
+    }
 }

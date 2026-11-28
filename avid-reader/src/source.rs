@@ -265,9 +265,11 @@ pub struct OriginalTrack {
     pub sample_rate: Option<f64>,
     pub stored_quantization_bits: Option<i64>,
     pub display_raster: Option<(i64, i64)>,
+    /// Exact saved Rec.709 descriptor tags and 8-bit video levels.
+    pub rec709_video_levels: bool,
     /// Referenced file-mob track label; not a decoder stream or channel ordinal.
     pub file_track: Option<i64>,
-    /// Evidence for the observed automatic adapter's linked AAC origin.
+    /// Saved file-track origin for the qualified linked AAC layouts.
     pub motion_audio_track_start: Option<i64>,
 }
 #[derive(Debug)]

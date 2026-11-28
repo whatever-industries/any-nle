@@ -27,17 +27,7 @@ pub(super) const UME_PROVIDER: Uuid = Uuid {
     data3: 0x41f5,
     data4: [0x9a, 0x68, 0xf0, 0xca, 0xde, 0xfd, 0xbb, 0x71],
 };
-pub(super) const TERMINAL_SOURCE: MobId = MobId {
-    label: [6, 10, 43, 52, 1, 1, 1, 1, 1, 1, 15, 0],
-    length: 0x13,
-    instance: [0; 3],
-    material: Uuid {
-        data1: 0x060e2b34,
-        data2: 0x7f7f,
-        data3: 0x2a80,
-        data4: [0; 8],
-    },
-};
+pub(super) use avid_reader::mobid::UME_TERMINAL_SOURCE as TERMINAL_SOURCE;
 
 pub(super) fn new_bin() -> Result<(AvbDocument, u32)> {
     let timestamp = unix_seconds(SystemTime::now())?;

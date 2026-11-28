@@ -113,7 +113,7 @@ impl Reason {
             OriginalLocator => Self::OriginalLocator,
             OriginalMedia => Self::OriginalMedia,
             NewMedia | ProxyMedia | Rewrap => Self::NewMedia,
-            MediaTools => Self::MediaTools,
+            BundledMediaTools | MediaTools => Self::MediaTools,
             Effects => Self::EffectOmission,
             GroupClipMode => Self::SeparateFiles,
             SequenceTiming => Self::Timing,

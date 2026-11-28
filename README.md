@@ -60,6 +60,21 @@ for what Any NLE preserves and where equivalent transfer still needs work.
 | Conversion behavior and coverage by direction | [Decisions explained](docs/DECISIONS-EXPLAINED.md) and [roadmap](docs/ROADMAP.md#linked-media-conversion-readiness) |
 | Current implementation and qualification priorities | [Next work](docs/ROADMAP.md#next-work) |
 
+## Media coverage
+
+These are representative tested profiles. Linking depends on the container,
+codec variant, raster, exact frame rate, source clock, and physical audio layout.
+Use **Review** in the wizard to check the media in your project.
+
+| Route | Representative media |
+| --- | --- |
+| **Avid → Premiere 27** | Direct links for qualified managed DNxHD and DNxHR OP-Atom, AVC MOV and MP4, WAV, MP3, and stills. Rewrap covers additional managed DNx and ProRes variants. The macOS helper can import eligible originals when a Premiere media record is needed. [Direct links](docs/SPLIT-EDIT-AUDIO-2026-11-06.md#premiere-27-direct-linking) · [Rewrap](docs/MEDIA-REWRAP.md#managed-picture-and-mono-streams) |
+| **Avid → Resolve** | The macOS preview covers 1080p23.976 with qualified managed DNxHR picture and mono siblings or linked AVC/AAC originals. Managed media can link in place or rewrap to OP1a. [Tested profiles](docs/ROADMAP.md#avid--resolve) |
+| **Premiere → Resolve** | Internal writer with qualified ProRes, AVC, and selected HEVC picture, separate WAV, and selected embedded PCM or AAC layouts. Resolve Studio can supply Media Pool records for eligible originals. [Standalone and assisted linking](docs/RESOLVE-TURNOVER-IMPLEMENTATION.md#automatic-native-media-import-fallback) |
+| **Resolve → Premiere** | Internal writer with qualified ProRes, selected RED R3D, stills, separate WAV, and scoped mono MP3. [Tested profiles](docs/RESOLVE-SOURCE-READER.md#editable-conversion-profiles) |
+| **Premiere → Avid** | Internal writer with linked ProRes/WAV and AVC/AAC MP4, and reuse of qualified managed DNxHD OP-Atom with mono PCM24 siblings. [Tested profiles](docs/AVID-MANAGED-MEDIA-STAGING.md#replay-saved-premiere-and-resolve-projects) |
+| **Resolve → Avid** | Early internal writer with linked ProRes MOV and PCM WAV. [Tested profile](docs/ROADMAP.md#resolve--avid) |
+
 ## Command line
 
 Save settings from Review and replay them with the same job engine as the

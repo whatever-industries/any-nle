@@ -63,7 +63,7 @@ pub struct Choices {
 impl Default for Choices {
     fn default() -> Self {
         Self {
-            mode: ClipMode::Rewrap,
+            mode: ClipMode::default(),
             allow_offline_media: false,
             prefer_source_media: false,
             attach_avid_proxies: false,

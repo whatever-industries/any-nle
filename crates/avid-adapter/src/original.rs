@@ -40,6 +40,8 @@ pub struct OriginalOptions {
     pub proxy_rewrap_dir: Option<PathBuf>,
     pub ffmpeg: PathBuf,
     pub allow_media_gaps: bool,
+    /// Permit a marked gap when an ordinary linked original cannot be qualified during managed rewrap.
+    pub allow_linked_original_gaps: bool,
     /// Keep the qualified pair of managed mono siblings when their picture is absent.
     pub preserve_managed_audio_without_picture: bool,
     /// Verify ordinary linked streams for a destination with a native importer.
@@ -59,6 +61,7 @@ impl Default for OriginalOptions {
             proxy_rewrap_dir: None,
             ffmpeg: "ffmpeg".into(),
             allow_media_gaps: false,
+            allow_linked_original_gaps: false,
             preserve_managed_audio_without_picture: false,
             verify_linked_imports: false,
             collect_blocked_locators: false,
@@ -1207,7 +1210,8 @@ fn probe_with_linked_imports(
         Some(Value::Arr(streams)) if streams.first().is_some_and(|s|
             text(s, "codec_name").as_deref() == Some("prores")
                 && (same_rate_movie::is_25_or_2997(ratio(s, "avg_frame_rate"))
-                    || same_rate_movie::custom_prores_raster(s))) =>
+                    || same_rate_movie::custom_prores_raster(s)
+                    || same_rate_movie::timecoded_23976_prores_hq(path, &metadata))) =>
         {
             prove_prores_cadence(path, tool, &streams[0], ratio(&streams[0], "avg_frame_rate").unwrap(), check)?;
             None
@@ -1592,16 +1596,24 @@ fn has_aac_priming_packet(probe: &Value, stream: i64) -> bool {
         }))
 }
 
-fn same_rate_aac_master(
-    master: &av::SourceMaster, samples: i64, picture: &Value, rate: av::Rate, allow_picture_markers: bool,
-) -> bool {
-    let [a, b, c] = master.master.tracks.as_slice() else { return false; };
-    let Some(encoded_length) = samples.checked_add(1024) else { return false; };
-    let Some(frames) = number(picture, "nb_frames").filter(|&n| n > 0) else { return false; };
+pub(super) fn same_rate_aac_origin(
+    master: &av::SourceMaster, samples: i64, picture: &Value, rate: av::Rate, timecoded_hd: bool,
+) -> Option<i64> {
+    let [a, b, c] = master.master.tracks.as_slice() else { return None; };
+    if master.originals.len() != 3 {
+        return None;
+    }
+    let encoded_length = samples.checked_add(1024)?;
+    let frames = number(picture, "nb_frames").filter(|&n| n > 0)?;
     let legacy = rate == av::Rate::new(24, 1).unwrap();
     let mut lanes = [(a.kind, a.index), (b.kind, b.index), (c.kind, c.index)];
     lanes.sort_unstable();
-    lanes == [(avid_reader::extract::KIND_PICTURE, 1),
+    let sound = || master.originals.iter().zip(&master.master.tracks)
+        .filter(|(_, track)| track.kind == avid_reader::extract::KIND_SOUND);
+    let (first, _) = sound().next()?;
+    let origin = first.as_ref()?.motion_audio_track_start?;
+    ((origin == 1 || timecoded_hd && origin == 0)
+        && lanes == [(avid_reader::extract::KIND_PICTURE, 1),
         (avid_reader::extract::KIND_SOUND, 1), (avid_reader::extract::KIND_SOUND, 2)]
         && master.rate == Some(rate)
         && ratio(picture, "avg_frame_rate") == Some(crate::rational(rate))
@@ -1618,7 +1630,7 @@ fn same_rate_aac_master(
         && master.offsets.len() == 3
         && master.offsets.iter().all(|o| matches!(o, av::Observed::Known(0)))
         && (master.master.markers.is_empty()
-            || allow_picture_markers && same_rate_movie::verified_picture_markers(master, rate, frames))
+            || timecoded_hd && same_rate_movie::verified_picture_markers(master, rate, frames))
         && (legacy || shared_saved_locator(master).is_some()
             && master.originals.iter().zip(&master.master.tracks).any(|(original, track)|
                 track.kind == avid_reader::extract::KIND_PICTURE && original.as_ref().is_some_and(|raw|
@@ -1626,13 +1638,12 @@ fn same_rate_aac_master(
                         number(picture, "width").zip(number(picture, "height"))
                         && av::Rate::from_avid(raw.descriptor_rate) == Some(rate)
                         && raw.descriptor_length == frames && raw.file_track == Some(1))))
-        && master.originals.iter().zip(&master.master.tracks)
-            .filter(|(_, t)| t.kind == avid_reader::extract::KIND_SOUND)
-            .all(|(original, t)| original.as_ref().is_some_and(|raw|
+        && sound().all(|(original, t)| original.as_ref().is_some_and(|raw|
                 raw.descriptor_class == "MPGA" && raw.descriptor_rate == 46.875
                     && raw.descriptor_length == encoded_length
                     && raw.sample_rate == Some(48000.0) && raw.channels == Some(2)
-                    && raw.motion_audio_track_start == Some(1) && raw.file_track == Some(t.index)))
+                    && raw.motion_audio_track_start == Some(origin) && raw.file_track == Some(t.index))))
+        .then_some(origin)
 }
 
 fn qualify_uhd_avc_aac(probe: &Value, streams: &[Value], master: &av::SourceMaster) -> Result<bool, String> {
@@ -1645,7 +1656,7 @@ fn qualify_uhd_avc_aac(probe: &Value, streams: &[Value], master: &av::SourceMast
     if number(video, "index") != Some(0) || number(audio, "index") != Some(1)
         || !has_aac_priming_packet(probe, 1)
         || !number(audio, "duration_ts").is_some_and(|samples|
-            same_rate_aac_master(master, samples, video, av::Rate::new(24_000, 1001).unwrap(), false))
+            same_rate_aac_origin(master, samples, video, av::Rate::new(24_000, 1001).unwrap(), false) == Some(1))
     {
         return Err("UHD AVC AAC MP4 requires matching 23.976 descriptors, two saved channels and verified AAC priming".into());
     }
@@ -1666,6 +1677,15 @@ impl OriginalIndex {
             .ok_or("original omissions exceed 64 MiB")?;
         self.omitted_media.insert(master.id.clone(), reason);
         Ok(())
+    }
+
+    fn omit_linked_original(
+        &mut self, master: &av::SourceMaster, ordinal: usize, reason: String, used: &mut usize,
+    ) -> Result<(), String> {
+        for track in 0..ordinal {
+            self.tracks.remove(&(master.id.clone(), track));
+        }
+        self.omit_media(master, reason, used)
     }
 
     pub fn scan(facts: &av::SourceProject, options: &OriginalOptions) -> Result<Self, String> {
@@ -1864,7 +1884,9 @@ impl OriginalIndex {
             }
             let unused_path = references.filter(|refs| refs.can_omit(m))
                 .and_then(|_| shared_saved_locator(m));
-            let gap_path = options.allow_media_gaps.then(|| gap_saved_locator(m)).flatten();
+            let linked_gap = options.allow_linked_original_gaps.then(|| gap_saved_locator(m)).flatten()
+                .filter(|path| !Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mxf")));
+            let gap_path = if options.allow_media_gaps { gap_saved_locator(m) } else { linked_gap };
             for (i, raw) in m.originals.iter().enumerate() {
                 check()?;
                 let raw = raw.as_ref().unwrap();
@@ -2026,13 +2048,24 @@ impl OriginalIndex {
                     if pinned.get(&path).is_some_and(|old| old != &before) {
                         return Err(media_issue("original content changed between source selections".into(), true, check));
                     }
-                    let observed = inspect(&path, check)
-                        .map_err(|error| media_issue(describe(error), true, check))?;
+                    let observed = match inspect(&path, check) {
+                        Err(error) if linked_gap.is_none() => {
+                            return Err(media_issue(describe(error), true, check));
+                        }
+                        observed => observed,
+                    };
                     let after = crate::revision::file_revision_checked(&path, check)
                         .map_err(|e| media_issue(describe(format!("original revision recheck failed: {e}")), true, check))?;
                     if before != after {
                         return Err(media_issue("original content changed during stream probe".into(), true, check));
                     }
+                    let observed = match observed {
+                        Ok(observed) => observed,
+                        Err(error) => {
+                            out.omit_linked_original(m, i, describe(error), &mut used)?;
+                            continue 'master;
+                        }
+                    };
                     if !pinned.contains_key(&path) {
                         used = used
                             .checked_add(
@@ -2072,6 +2105,10 @@ impl OriginalIndex {
                         direct
                     };
                     let selected = match direct {
+                        Err(reason) if linked_gap.is_some() => {
+                            out.omit_linked_original(m, i, describe(reason), &mut used)?;
+                            continue 'master;
+                        }
                         Err(reason) if i == 0 && (gap_path.is_some()
                             || unused_path.is_some() && gap_saved_locator(m).is_some())
                             && matches!(v.get("streams"), Some(Value::Arr(streams)) if unsupported_pcm_movie(m, streams)) =>
@@ -2098,9 +2135,14 @@ impl OriginalIndex {
                         continue;
                     }
                 }
-                if let Some(selected) = additional_media::select(m, i, &path, physical)
-                    .map_err(|error| media_issue(describe(error), false, check))?
-                {
+                let additional = match additional_media::select(m, i, &path, physical) {
+                    Err(reason) if linked_gap.is_some() => {
+                        out.omit_linked_original(m, i, describe(reason), &mut used)?;
+                        continue 'master;
+                    }
+                    result => result.map_err(|error| media_issue(describe(error), false, check))?,
+                };
+                if let Some(selected) = additional {
                     used = used.checked_add(selection_cost(m, raw, &path))
                         .filter(|n| *n <= MAX_ORIGINAL_INDEX_BYTES)
                         .ok_or("original index exceeds 64 MiB")?;
@@ -2224,6 +2266,10 @@ impl OriginalIndex {
                     };
                     let defaulted = match picture_profile {
                         Ok(defaulted) => defaulted,
+                        Err(reason) if linked_gap.is_some() => {
+                            out.omit_linked_original(m, i, describe(reason), &mut used)?;
+                            continue 'master;
+                        }
                         Err(reason) if i == 0 && (gap_path.is_some()
                             || unused_path.is_some() && gap_saved_locator(m).is_some())
                             && unsupported_pcm_movie(m, streams) =>
@@ -2387,7 +2433,7 @@ impl OriginalIndex {
                         && !adapter_masters.contains(&m.master.mob_id)
                         && (uhd_avc_aac || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
                             && videos.first().is_some_and(|picture|
-                                same_rate_aac_master(m, len, picture, av::Rate::new(24, 1).unwrap(), false)));
+                                same_rate_aac_origin(m, len, picture, av::Rate::new(24, 1).unwrap(), false) == Some(1)));
                     if !matches!(channels, 1 | 2)
                         || raw.channels != Some(channels)
                         || raw.sample_rate != Some(sr as f64)

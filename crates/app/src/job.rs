@@ -190,6 +190,7 @@ pub enum BlockerKind {
     OriginalMedia,
     NewMedia,
     ProxyMedia,
+    BundledMediaTools,
     MediaTools,
     Effects,
     Rewrap,

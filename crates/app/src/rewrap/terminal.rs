@@ -1,5 +1,5 @@
-//! Verify indexed pictures and zero-only tails in the retained DNxHR LB and ProRes layouts.
-use super::backend::{integer, read_stdout, run, Probe};
+//! Verify indexed pictures and zero-only tails in the retained DNx and ProRes layouts.
+use super::backend::{integer, read_stdout, run, Probe, OP_ATOM};
 use super::receipts::{obj, text};
 use super::source::{layout, IndexSpan};
 use super::R;
@@ -23,10 +23,19 @@ const PREFIX: [u8; 5] = [0, 0, 2, 128, 3];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Profile {
     Dnx,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     ManagedDnxHd,
     ProResFreeze,
     ProResLt,
+}
+
+impl Profile {
+    fn dnx_cid(self) -> Option<u32> {
+        match self {
+            Self::Dnx => Some(1274),
+            Self::ManagedDnxHd => Some(1253),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -245,7 +254,7 @@ impl Terminal {
     pub(super) fn receipt(&self) -> Value {
         obj(vec![
             ("reason", text(match self.profile {
-                Profile::ManagedDnxHd => "verified indexed managed DNxHD CID 1253 pictures",
+                Profile::ManagedDnxHd => "verified zero-only terminal packet after complete indexed DNxHD CID 1253 pictures",
                 Profile::Dnx => "verified zero-only terminal packet after complete scoped DNxHR LB coded pictures; compatibility handling, not a universal padding rule",
                 Profile::ProResFreeze => "verified zero-only terminal packet after the complete generated ProRes Freeze Frame",
                 Profile::ProResLt => "verified zero-only terminal packet after complete indexed ProRes 422 LT pictures",
@@ -260,8 +269,12 @@ impl Terminal {
         ])
     }
     pub(super) fn qualify(path: &Path, probe: &Probe, tool: &Path, rate: Fraction) -> R<Self> {
+        Self::qualify_packets(path, probe, tool, Self::qualify_dnx_layout(path, probe, rate)?)
+    }
+    fn qualify_dnx_layout(path: &Path, probe: &Probe, rate: Fraction) -> R<Self> {
         require(
-            rate == Fraction::new(24000, 1001) && probe.streams.len() == 1,
+            rate == Fraction::new(24000, 1001) && probe.streams.len() == 1
+                && probe.stream_indices.len() == 1,
             "unsupported rate/layout",
         )?;
         let s = &probe.streams[0];
@@ -269,7 +282,6 @@ impl Terminal {
         require(
             s.kind == "video"
                 && s.codec == "dnxhd"
-                && s.profile == "DNXHR LB"
                 && s.width == 1920
                 && s.height == 1080
                 && s.pix == "yuv422p"
@@ -277,12 +289,17 @@ impl Terminal {
                 && s.ticks % unit == 0,
             "unsupported picture descriptor",
         )?;
+        let profile = match s.profile.as_str() {
+            "DNXHR LB" => Profile::Dnx,
+            "DNXHD" if probe.op == OP_ATOM => Profile::ManagedDnxHd,
+            _ => return Err("terminal picture packet refused: unsupported picture descriptor".into()),
+        };
         let frames = s.ticks / unit;
         require(
             (1..=MAX_FRAMES).contains(&frames) && s.packets == frames + 1,
             "not a bounded N+1 packet case",
         )?;
-        Self::qualify_packets(path, probe, tool, Self::physical(path, frames)?)
+        Self::physical_profile(path, frames, profile)
     }
     pub(super) fn qualify_freeze(path: &Path, probe: &Probe, tool: &Path) -> R<Self> {
         require(
@@ -306,8 +323,7 @@ impl Terminal {
     }
     pub(super) fn recheck(&self, path: &Path, probe: &Probe, tool: &Path, rate: Fraction) -> R<Self> {
         match self.profile {
-            Profile::Dnx => Self::qualify(path, probe, tool, rate),
-            Profile::ManagedDnxHd => return Err("managed DNxHD is verified through its indexed layout".into()),
+            Profile::Dnx | Profile::ManagedDnxHd => Self::qualify(path, probe, tool, rate),
             Profile::ProResFreeze => Self::qualify_freeze(path, probe, tool),
             Profile::ProResLt => Self::qualify_lt(path, probe, tool),
         }
@@ -337,9 +353,6 @@ impl Terminal {
             terminal.check_packets(&json::parse(&run(&mut cmd)?)?, stream)?;
         }
         Ok(terminal)
-    }
-    fn physical(path: &Path, frames: i64) -> R<Self> {
-        Self::physical_profile(path, frames, Profile::Dnx)
     }
     fn physical_profile(path: &Path, frames: i64, profile: Profile) -> R<Self> {
         Self::physical_indexed(path, frames, profile, true)
@@ -429,7 +442,7 @@ impl Terminal {
                         require(&picture == first, "generated ProRes pictures are not byte-identical")?;
                         picture[..28].to_vec()
                     } else {
-                        header(&mut file, offset, if profile == Profile::ManagedDnxHd { 1253 } else { 1274 })?
+                        header(&mut file, offset, profile.dnx_cid().ok_or("expected indexed DNx pictures")?)?
                     };
                     if i == 0 {
                         header_prefix = current;
@@ -522,6 +535,7 @@ impl Terminal {
         )
     }
     pub(super) fn verify_output(&self, path: &Path) -> R<()> {
+        let cid = self.profile.dnx_cid().ok_or("expected frame-wrapped DNx output")?;
         let layout = layout(path)?;
         let pictures: Vec<_> = layout.essence.iter().filter(|e| e.kind == 0x15).collect();
         require(
@@ -531,11 +545,11 @@ impl Terminal {
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         for e in pictures {
             require(
-                e.bytes == FRAME && e.key[14] == 0x0c,
+                e.bytes == self.frame_bytes && e.key[14] == 0x0c,
                 "output is not exact frame-wrapped DNx picture",
             )?;
             require(
-                header(&mut file, e.offset, 1274)? == self.header_prefix,
+                header(&mut file, e.offset, cid)? == self.header_prefix,
                 "output coded header format changed",
             )?;
         }
@@ -574,7 +588,16 @@ pub(super) fn require_filter(tool: &Path) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::backend::Stream;
     use std::fs;
+
+    fn klv(out: &mut Vec<u8>, key: [u8; 16], value: &[u8]) {
+        out.extend(key);
+        out.push(0x88);
+        out.extend((value.len() as u64).to_be_bytes());
+        out.extend(value);
+    }
+
     struct Scratch(std::path::PathBuf);
     impl Scratch {
         fn new() -> Self {
@@ -594,12 +617,6 @@ mod tests {
         fn write_segments(&self, body: &[u8], segments: &[&BTreeMap<u16, Vec<u8>>]) {
             // Deliberately minimal physical framing control, not a native/application fixture.
             let mut bytes = Vec::new();
-            fn klv(out: &mut Vec<u8>, key: [u8; 16], value: &[u8]) {
-                out.extend(key);
-                out.push(0x88);
-                out.extend((value.len() as u64).to_be_bytes());
-                out.extend(value);
-            }
             let mut partition = vec![0; 104];
             partition[48..52].copy_from_slice(&2u32.to_be_bytes());
             partition[60..64].copy_from_slice(&1u32.to_be_bytes());
@@ -630,7 +647,7 @@ mod tests {
         }
         fn physical(&self, body: &[u8], fields: &BTreeMap<u16, Vec<u8>>) -> R<Terminal> {
             self.write(body, fields);
-            Terminal::physical(&self.0, 2)
+            Terminal::physical_profile(&self.0, 2, Profile::Dnx)
         }
     }
     impl Drop for Scratch {
@@ -674,12 +691,55 @@ mod tests {
         let scratch = Scratch::new();
         let (mut body, fields) = dnx_control(1253, 8192);
         scratch.write_segments(&body, &[&fields]);
-        let check = || Terminal::physical_indexed(&scratch.0, 2, Profile::ManagedDnxHd, true);
-        assert_eq!(check().unwrap().bytes, 8192);
+        let rate = Fraction::new(24000, 1001);
+        let mut probe = Probe {
+            raw: Value::Null,
+            streams: vec![Stream {
+                kind: "video".into(), codec: "dnxhd".into(), ticks: 2 * ticks_per_unit(rate),
+                packets: 3, width: 1920, height: 1080, rate: "24000/1001".into(),
+                pix: "yuv422p".into(), profile: "DNXHD".into(),
+                samples: 0, bits: 0, channels: 0, color: vec![],
+            }],
+            op: OP_ATOM.into(), tc: None, stream_indices: vec![0], references: vec![],
+        };
+        let tail = Terminal::qualify_dnx_layout(&scratch.0, &probe, rate).unwrap();
+        assert_eq!(tail.bytes, 8192);
+        let offset = i64::try_from(tail.essence_offset).unwrap();
+        let frame_bytes = i64::try_from(FRAME).unwrap();
+        for frame in 0..2 {
+            tail.check_packet(frame, 0, [0, frame as i64, frame as i64, 1, frame_bytes,
+                offset + frame as i64 * frame_bytes]).unwrap();
+        }
+        let tail_pos = offset + 2 * frame_bytes;
+        tail.check_packet(2, 0, [0, 2, 2, 1, 8192, tail_pos]).unwrap();
+        assert!(tail.check_packet(2, 0, [0, 2, 2, 1, 8192, tail_pos + 1]).is_err());
+
+        probe.op.clear();
+        assert!(Terminal::qualify_dnx_layout(&scratch.0, &probe, rate).is_err());
+        probe.op = OP_ATOM.into();
+        let check = || Terminal::qualify_dnx_layout(&scratch.0, &probe, rate);
+        let mut shifted = fields.clone();
+        *shifted.get_mut(&0x3f0a).unwrap().last_mut().unwrap() ^= 1;
+        scratch.write_segments(&body, &[&shifted]);
+        assert!(check().unwrap_err().contains("coded boundary"));
+
+        let output = Scratch::new();
+        let frame_wrapped = |body: &[u8]| {
+            let mut bytes = Vec::new();
+            for frame in body[..FRAME as usize * 2].chunks_exact(FRAME as usize) {
+                klv(&mut bytes, [6, 14, 43, 52, 1, 2, 1, 1, 13, 1, 3, 1, 0x15, 1, 0x0c, 1], frame);
+            }
+            fs::write(&output.0, bytes).unwrap();
+        };
+        frame_wrapped(&body);
+        tail.verify_output(&output.0).unwrap();
+
         *body.last_mut().unwrap() = 1;
         scratch.write_segments(&body, &[&fields]);
         assert!(check().unwrap_err().contains("nonzero terminal data"));
         let (wrong_cid, _) = dnx_control(1274, 8192);
+        frame_wrapped(&wrong_cid);
+        assert!(tail.verify_output(&output.0).unwrap_err().contains("CID/raster"));
         scratch.write_segments(&wrong_cid, &[&fields]);
         assert!(check().unwrap_err().contains("CID/raster"));
     }

@@ -265,6 +265,13 @@ picture matched the intended source frame, and external read-back
 confirmed the paths, clock, and both independently trimmed mono lanes.
 An isolated AAC render comparison remains open.
 
+The reverse Avid → Premiere reader also accepts the verified zero-offset
+UME AAC route. It checks both saved mono selectors and the physical
+packet clock before using the original playable range with zero added
+frames. Rewrap mode keeps these UME originals linked. A saved Rec.709
+video-level descriptor on this route supplies the Premiere source
+override for matching sRGB-tagged AVC.
+
 #### Existing managed DNxHD OP-Atom links
 
 The internal Premiere route can reconstruct one editable Avid master

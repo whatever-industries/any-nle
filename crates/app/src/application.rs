@@ -399,6 +399,7 @@ fn read_avid_source(a: &Args, link_managed_op1a: bool) -> Result<AvidRead, Strin
                 proxy_rewrap_dir: a.proxy_rewrap_dir.clone(),
                 ffmpeg: tools.ffmpeg,
                 allow_media_gaps: link_dry_gain,
+                allow_linked_original_gaps: false,
                 preserve_managed_audio_without_picture: link_managed_op1a && a.link_originals,
                 collect_blocked_locators: false,
                 verify_linked_imports: false,

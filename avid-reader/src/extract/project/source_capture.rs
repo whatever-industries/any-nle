@@ -2,6 +2,7 @@
 //! No native node/address survives bin compilation. Legacy callers never enable
 //! capture and continue through the same compatibility finish implementation.
 use super::*;
+use crate::io::Uuid;
 use crate::source::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -174,6 +175,113 @@ fn borrowed_attrs<'a>(ctx: &Ctx<'a>, node: &Node) -> &'a [(String, Value)] {
         _ => &[],
     }
 }
+
+/// A same-rate UME AAC file package can reach the playable origin directly.
+/// The saved selectors and the exact file/physical sequences distinguish
+/// this route from a missing start position on an unresolved file track.
+fn linked_aac_zero_origin(
+    ctx: &Ctx<'_>, file: &Node, descriptor: &Node, track: &Node, rate: Rate,
+    ambiguous: &HashSet<MobId>,
+) -> Option<i64> {
+    if (rate.num, rate.den) != (24_000, 1001) || track.get("start_pos").is_some()
+        || int(file, "mob_type_id") != Some(MOB_SOURCE) || ambiguous.contains(&mob_id(file)?)
+    {
+        return None;
+    }
+    let lane = int(track, "index").filter(|lane| matches!(lane, 1 | 2))?;
+    let frames = int(file, "length").filter(|&frames| frames > 0)?;
+    let attr = |node, key| unique_attribute(borrowed_attrs(ctx, node), key).and_then(Value::as_int);
+    if attr(file, "_SAVED_AAF_AUDIO_RATE_NUM") != Some(48_000)
+        || attr(file, "_SAVED_AAF_AUDIO_RATE_DEN") != Some(1)
+        || attr(file, "_SAVED_AAF_AUDIO_LENGTH") != Some(frames.checked_mul(2002)?.checked_add(1024)?)
+        || attr(file, "_SAVED_AAF_PHYSICAL_TRACK_NUMBER") != Some(2)
+    {
+        return None;
+    }
+    let file_lane = ctx.deref(track.get("component"))?;
+    if attr(file_lane, "_SAVED_AAF_SLOTID") != Some(2)
+        || attr(file_lane, "_SAVED_AAF_PHYSICAL_TRACK_NUMBER") != Some(2)
+        || attr(file_lane, "_SAVED_AAF_MONOSLOTID") != Some(lane + 2)
+    {
+        return None;
+    }
+    let file_clip = zero_origin_aac_component(ctx, file_lane, rate, frames, 0)?;
+    let physical_id = mob_id(file_clip).filter(|id| !ambiguous.contains(id))?;
+    let physical = ctx.mobs.get(&physical_id)?;
+    let physical_descriptor = ctx.deref(physical.get("descriptor"))?;
+    let file_descriptor = ctx.deref(descriptor.get("physical_media"))?;
+    if int(file_clip, "track_id") != Some(lane)
+        || int(physical, "mob_type_id") != Some(MOB_SOURCE)
+        || int(physical, "length") != frames.checked_add(1)
+        || float(physical, "edit_rate").and_then(Rate::from_avid) != Some(rate)
+        || physical_descriptor.class != *b"MDES"
+        || file_descriptor.class != *b"MDES"
+        || int(physical_descriptor, "mob_kind") != Some(5)
+    {
+        return None;
+    }
+    let direct_locator = ctx.deref(physical_descriptor.get("locator"))?;
+    let file_locator = ctx.deref(file_descriptor.get("locator"))?;
+    if direct_locator.class != *b"FILE" || file_locator.class != *b"FILE"
+        || ["path_posix", "path_utf8", "path"].into_iter().any(|key| direct_locator.get(key) != file_locator.get(key))
+    {
+        return None;
+    }
+    let tracks = ctx.tracks(physical);
+    let mut matched = tracks.iter().filter_map(|track| {
+        (int(track, "index") == Some(lane)).then(|| ctx.deref(track.get("component"))).flatten()
+            .filter(|component| int(component, "media_kind_id") == Some(KIND_SOUND))
+    });
+    let physical_lane = matched.next()?;
+    if matched.next().is_some()
+        || attr(physical_lane, "_SAVED_AAF_SLOTID") != Some(lane + 2)
+        || attr(physical_lane, "_SAVED_AAF_PHYSICAL_TRACK_NUMBER") != Some(lane)
+    {
+        return None;
+    }
+    let terminal = zero_origin_aac_component(ctx, physical_lane, rate, frames, 1)?;
+    (int(terminal, "track_id") == Some(0)
+        && mob_id(terminal) == Some(crate::mobid::UME_TERMINAL_SOURCE))
+        .then_some(0)
+}
+
+fn zero_origin_aac_component<'a>(
+    ctx: &Ctx<'a>, sequence: &Node, rate: Rate, frames: i64, tail: i64,
+) -> Option<&'a Node> {
+    let Value::RefList(parts) = sequence.get("components")? else { return None; };
+    let [head, source, end] = parts.as_slice() else { return None; };
+    let head = ctx.deref(Some(head))?;
+    let source = ctx.deref(Some(source))?;
+    let end = ctx.deref(Some(end))?;
+    (sequence.class == *b"SEQU"
+        && [sequence, head, source, end].iter().all(|node|
+            int(node, "media_kind_id") == Some(KIND_SOUND)
+            && float(node, "edit_rate").and_then(Rate::from_avid) == Some(rate))
+        && head.class == *b"FILL" && int(head, "length") == Some(0)
+        && source.class == *b"SCLP" && int(source, "start_time") == Some(0)
+        && int(source, "length") == Some(frames)
+        && end.class == *b"FILL" && int(end, "length") == Some(tail))
+        .then_some(source)
+}
+
+fn rec709_video_levels(descriptor: &Node) -> bool {
+    if descriptor.class != *b"CDCI" {
+        return false;
+    }
+    [
+        ("transfer_characteristic", 0x04010101, 0x0102, 1),
+        ("color_primaries", 0x04010101, 0x0303, 6),
+        ("coding_equations", 0x04010101, 0x0202, 1),
+    ].into_iter().all(|(field, data1, data2, version)| {
+        descriptor.get(field) == Some(&Value::Uuid(Uuid {
+            data1, data2, data3: 0, data4: [6, 14, 43, 52, 4, 1, 1, version],
+        }))
+    }) && [
+        ("component_width", 8), ("black_ref_level", 16),
+        ("white_ref_level", 235), ("color_range", 220),
+    ].into_iter().all(|(field, value)| int(descriptor, field) == Some(value))
+}
+
 fn input_transform_text<'a>(ctx: &Ctx<'a>, file: &Node) -> Option<Result<&'a str, &'static str>> {
     if int(file, "mob_type_id") != Some(MOB_SOURCE) {
         return None;
@@ -614,9 +722,13 @@ impl InputContext {
                             let t = found.next()?;
                             if found.next().is_some() { return None; }
                             let child = ctx.only_source_clip(t).ok()?;
-                            (int(child, "start_time") == Some(0)
-                                && float(child, "edit_rate").and_then(Rate::from_avid) == Some(rate))
-                                .then(|| int(t, "start_pos")).flatten()
+                            if int(child, "start_time") != Some(0)
+                                || float(child, "edit_rate").and_then(Rate::from_avid) != Some(rate)
+                            {
+                                return None;
+                            }
+                            int(t, "start_pos").filter(|&start| start != 0)
+                                .or_else(|| linked_aac_zero_origin(ctx, m, d, t, rate, ambiguous))
                         })
                     } else { None };
                     Some(OriginalTrack {
@@ -628,6 +740,7 @@ impl InputContext {
                         sample_rate: float(d, "sample_rate"),
                         stored_quantization_bits: int(d, "quantization_bits"),
                         display_raster: int(d, "display_width").zip(int(d, "display_height")),
+                        rec709_video_levels: rec709_video_levels(d),
                         file_track,
                         motion_audio_track_start,
                     })

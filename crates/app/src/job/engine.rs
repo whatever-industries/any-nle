@@ -471,7 +471,7 @@ fn prepare_job(
     };
     // The packaged wizard requires verified bundled tools. Explicit developer paths are deliberate overrides.
     let tools = backend_bundle::resolve(spec.ffmpeg.as_deref(), spec.ffprobe.as_deref(), true)
-        .map_err(blocker(MediaTools))?;
+        .map_err(blocker(BundledMediaTools))?;
     progress(
         cb,
         "source",
@@ -514,6 +514,7 @@ fn prepare_job(
                 proxy_rewrap_dir: spec.proxy_rewrap_dir.clone(),
                 ffmpeg: tools.ffmpeg.clone(),
                 allow_media_gaps: linked,
+                allow_linked_original_gaps: !linked,
                 preserve_managed_audio_without_picture: spec.mode == ClipMode::Separate,
                 collect_blocked_locators: for_review,
                 verify_linked_imports: assisted,

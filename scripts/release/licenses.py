@@ -25,6 +25,10 @@ def applicable_grant(expression, texts):
         'Zlib': 'permission is granted to anyone to use this software' in text,
         'MPL-2.0': 'mozilla public license' in text and 'source code form' in text,
         'CC0-1.0': 'cc0' in text and 'waiver' in text,
+        'CDLA-Permissive-2.0': (
+            'community data license agreement - permissive - version 2.0' in text
+            and 'makes available the text of this agreement with the shared data' in text
+        ),
         'Unicode-3.0': 'unicode' in text and 'permission is hereby granted' in text,
         'BSL-1.0': 'boost software license' in text and 'permission is hereby granted' in text,
         'Unlicense': 'unencumbered software released into the public domain' in text,

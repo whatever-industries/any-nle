@@ -43,8 +43,9 @@ graph output, media links, bin layout, and headless wizard report checks.
 Cargo places the executables in `crates/target/release/` by default. For
 development, commands such as `any-nle --help` and `any-nle-gui --version`
 work without the media backend. Source builds use external `ffmpeg` and
-`ffprobe` for media preparation. See the [release guide](docs/RELEASE.md)
-for development and packaged backend requirements.
+`ffprobe` for media preparation. OP1a rewrap requires version 8.1 of both
+tools. Released packages bundle the pinned backend. See the
+[release guide](docs/RELEASE.md) for backend setup.
 
 ### Linked-media fixture for a new adapter
 
@@ -64,6 +65,39 @@ after reopen. Use `check-picture RENDER` to verify every counter frame.
 Compare isolated PCM lanes against the destination editor's own control
 with the same mix and export settings. The public suite exercises the
 saved WAV cache and graph reload without an editor.
+
+### AI-generated PNG fixtures
+
+Give every new AI-generated test PNG a stable filename and a replay recipe.
+Record the exact prompt, the visual features the test needs, the generator and
+model version, the settings it exposes (including the seed when available),
+and any reference images and post-processing steps. Specify the final raster,
+color space and alpha requirements when they matter. Use shareable descriptions
+and references for public fixtures.
+
+Save test results as JSON alongside the recipe. Record the fixture name, the
+checks run, expected and observed values, and units or tolerances where
+applicable. Identify the editor and build for native checks. For example:
+
+```json
+{
+  "fixture": "still-hold.png",
+  "verification": "editor_reopen",
+  "editor": { "name": "Premiere Pro", "version": "27.0.0", "build": 88 },
+  "checks": {
+    "duration_frames": { "expected": 48, "observed": 48 },
+    "media_online": { "expected": true, "observed": true }
+  }
+}
+```
+
+A prompt and seed can recreate a suitable test image, but model output can
+vary between runs or versions. For checks that depend on exact pixels,
+generate the PNG with a deterministic script and verify its checksum, or
+keep the smallest pinned PNG needed for the test. Keep automated acceptance
+runnable from a checkout without a live image-generation service. Generated
+copies can be cleared once the recipe has been replayed and the JSON results
+and any required references are retained.
 
 ## Find the code
 

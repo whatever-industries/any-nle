@@ -15,6 +15,17 @@ pub(super) fn custom_prores_raster(video: &Value) -> bool {
                 && (16..=16_384).contains(&w) && (16..=16_384).contains(&h))
 }
 
+pub(super) fn timecoded_23976_prores_hq(path: &Path, probe: &Value) -> bool {
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mov")) {
+        return false;
+    }
+    matches!(probe.get("streams"), Some(Value::Arr(streams))
+        if matches!(streams.as_slice(), [picture, timecode]
+            if text(picture, "codec_tag_string").as_deref() == Some("apch")
+                && ratio(picture, "avg_frame_rate") == Rational::new(24_000, 1001)
+                && text(timecode, "codec_tag_string").as_deref() == Some("tmcd")))
+}
+
 pub(super) fn frame_audio_extent(frames: i64, rate: av::Rate, round_up: bool) -> Option<i64> {
     let n = i128::from(frames).checked_mul(48_000)?.checked_mul(i128::from(rate.den))?;
     let d = i128::from(rate.num);
@@ -97,10 +108,14 @@ fn srgb_video_levels(video: &Value, master: &av::SourceMaster) -> bool {
         && matches!(&transform.value, av::Observed::Known(xml)
             if xml.strip_prefix(NAMED_LIST)
                 .or_else(|| xml.strip_prefix("<ColorTransformationList>")) == Some(GAMMA_STAGES))
-        && [
-            ("color_space", "bt709"), ("color_primaries", "bt709"),
-            ("color_transfer", "iec61966-2-1"), ("color_range", "tv"),
-        ].iter().all(|&(key, value)| text(video, key).as_deref() == Some(value))
+        && srgb_file_video_levels(video)
+}
+
+fn srgb_file_video_levels(video: &Value) -> bool {
+    [
+        ("color_space", "bt709"), ("color_primaries", "bt709"),
+        ("color_transfer", "iec61966-2-1"), ("color_range", "tv"),
+    ].iter().all(|&(key, value)| text(video, key).as_deref() == Some(value))
 }
 
 fn select_movie(
@@ -110,9 +125,10 @@ fn select_movie(
     let mov = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
     let custom_prores = mov && matches!(probe.get("streams"),
         Some(Value::Arr(streams)) if streams.first().is_some_and(custom_prores_raster));
+    let timecoded_prores = timecoded_23976_prores_hq(path, probe);
     let timecoded_aac = !importer && timecoded_hd_avc_aac(path, probe).is_some();
     let Some(rate) = master.rate else {
-        return if custom_prores {
+        return if custom_prores || timecoded_prores {
             Err("linked ProRes HQ master edit rate is unresolved".into())
         } else if picture_only_avc.is_some() {
             Err("linked picture-only AVC master edit rate is unresolved".into())
@@ -121,7 +137,7 @@ fn select_movie(
         };
     };
     if !importer && !is_25_or_2997(Some(crate::rational(rate))) && picture_only_avc.is_none()
-        && !custom_prores && !timecoded_aac
+        && !custom_prores && !timecoded_prores && !timecoded_aac
     {
         return Ok(None);
     }
@@ -159,7 +175,13 @@ fn select_movie(
             .iter().all(|&(key, value)| text(video, key).as_deref() == Some(value));
     // The standalone MP4 path still requires its complete AVC and AAC
     // packet proofs, physical timecode and verified saved audio selectors.
-    let source_srgb_video_levels = (srgb_prores || timecoded_aac)
+    let saved_avc_rec709 = timecoded_aac && master.input_transforms.is_empty()
+        && srgb_file_video_levels(video)
+        && master.master.tracks.iter().zip(&master.originals).any(|(track, raw)|
+            track.kind == KIND_PICTURE && raw.as_ref().is_some_and(|track| track.rec709_video_levels))
+        && tail.first().and_then(|audio| number(audio, "duration_ts")).is_some_and(|samples|
+            same_rate_aac_origin(master, samples, video, rate, true) == Some(0));
+    let source_srgb_video_levels = saved_avc_rec709 || (srgb_prores || timecoded_aac)
         && raster == (1920, 1080) && (rate_exact.num(), rate_exact.den()) == (24_000, 1001)
         && srgb_video_levels(video, master);
     let observed_codec;
@@ -226,7 +248,7 @@ fn select_movie(
     let (audio, timecode) = match tail {
         [] if importer || codec == "apch" || picture_only_avc.is_some() => (&tail[..0], None),
         [a] if is_audio(a) => (tail, None),
-        [tc] if custom_prores || importer => (&tail[..0], Some(tc)),
+        [tc] if custom_prores || timecoded_prores || importer => (&tail[..0], Some(tc)),
         [a, tc] if (importer || codec == "apch" || timecoded_aac) && is_audio(a) => (&tail[..1], Some(tc)),
         [a, b] if !importer && (codec == "avc1" && mov || mxf) && is_audio(a) && is_audio(b) => (tail, None),
         _ => return Err("linked movie has unqualified additional streams".into()),
@@ -256,7 +278,7 @@ fn select_movie(
     let expected = if audio.is_empty() { 1 } else { 3 };
     if master.master.tracks.len() != expected || master.originals.len() != expected
         || labels.len() != expected || !labels.contains(&(KIND_PICTURE, 1))
-        || expected == 1 && (picture_only_avc.is_some() || custom_prores)
+        || expected == 1 && (picture_only_avc.is_some() || custom_prores || timecoded_prores)
             && !master.master.stereo_pairs.is_empty()
         || expected == 3 && ![1, 2].iter().all(|&lane| labels.contains(&(KIND_SOUND, lane)))
     {
@@ -294,12 +316,12 @@ fn select_movie(
             }
             let (representation, bits, priming) = if format == "aac" {
                 qualify_stereo_aac_lc(stream)?;
-                if codec == "apch" || !has_aac_priming_packet(probe, index)
-                    || !same_rate_aac_master(master, samples, video, rate, timecoded_aac)
-                {
+                if codec == "apch" || !has_aac_priming_packet(probe, index) {
                     return Err("linked movie AAC extent or saved priming route disagrees".into());
                 }
-                ("aac", None, true)
+                let origin = same_rate_aac_origin(master, samples, video, rate, timecoded_aac)
+                    .ok_or("linked movie AAC extent or saved priming route disagrees")?;
+                ("aac", None, origin == 1)
             } else {
                 let tag = text(stream, "codec_tag_string");
                 let (representation, bits) = match (format.as_str(), tag.as_deref(), mp4) {

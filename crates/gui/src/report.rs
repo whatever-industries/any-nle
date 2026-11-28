@@ -37,6 +37,7 @@ pub(crate) struct ReportBrowser {
     pub(crate) changes: usize,
     pub(crate) warnings: usize,
     pub(crate) change_examples: Vec<usize>,
+    pub(crate) details_copied_until: Option<f64>,
     matches: Option<Vec<usize>>,
 }
 
